@@ -1794,6 +1794,14 @@ private Q_SLOTS:
         text.contents = QStringLiteral("typed");
         text.boundary = QRectF(0.1, 0.1, 0.3, 0.05);
         doc->addAnnotation(text);
+        // And this one an appearance stream, through MuPDF.
+        AnnotationData ink;
+        ink.kind = AnnotationData::Kind::Ink;
+        ink.color = Qt::red;
+        ink.width = 2;
+        ink.paths = {{QPointF(0.2, 0.6), QPointF(0.4, 0.7)}};
+        ink.boundary = QRectF(0.2, 0.6, 0.2, 0.1);
+        doc->addAnnotation(ink);
         QString error;
         // Extracting does not repack: what the page has to look like.
         const QString reference = m_dir.filePath(QStringLiteral("reference.pdf"));
@@ -1809,12 +1817,60 @@ private Q_SLOTS:
         QCOMPARE(QDir(m_dir.path()).entryList({QStringLiteral(".compact.pdf*")}, QDir::Files | QDir::Hidden).size(), 0);
         const auto reloaded = Document::load(path, QString(), &status);
         QCOMPARE(status, Document::LoadStatus::Ok);
-        QCOMPARE(reloaded->annotations(0).size(), 2);
+        QCOMPARE(reloaded->annotations(0).size(), 3);
         QCOMPARE(reloaded->annotations(0).at(0).contents, QStringLiteral("kept"));
         QCOMPARE(reloaded->annotations(0).at(1).contents, QStringLiteral("typed"));
+        QCOMPARE(reloaded->annotations(0).at(2).kind, AnnotationData::Kind::Ink);
         const auto expected = Document::load(reference, QString(), &status);
         QCOMPARE(status, Document::LoadStatus::Ok);
         QVERIFY(reloaded->render(0, QSize(612, 792)) == expected->render(0, QSize(612, 792)));
+    }
+
+    // Pen strokes carry an appearance stream: Apple's Preview, for one, shows
+    // ink annotations without one as nothing at all.
+    void inkAppearance()
+    {
+        const QString qpdf = QStandardPaths::findExecutable(QStringLiteral("qpdf"));
+        if (qpdf.isEmpty()) {
+            QSKIP("qpdf not installed");
+        }
+        const auto plain = [&](const QString &path) {
+            const QString out = m_dir.filePath(QStringLiteral("ink-plain.pdf"));
+            QFile::remove(out);
+            QProcess::execute(qpdf, {QStringLiteral("--qdf"), QStringLiteral("--object-streams=disable"), path, out});
+            return contentsOf(out);
+        };
+        const QString path = m_dir.filePath(QStringLiteral("ink.pdf"));
+        writePdf(path, 1, QStringLiteral("Ink"));
+        Document::LoadStatus status;
+        const auto doc = Document::load(path, QString(), &status);
+        QCOMPARE(status, Document::LoadStatus::Ok);
+        AnnotationData ink;
+        ink.kind = AnnotationData::Kind::Ink;
+        ink.color = Qt::red;
+        ink.width = 2;
+        ink.paths = {{QPointF(0.2, 0.6), QPointF(0.4, 0.7)}};
+        ink.boundary = QRectF(0.2, 0.6, 0.2, 0.1);
+        ink.id = doc->addAnnotation(ink);
+        QString error;
+        QVERIFY2(doc->save(path, &error), qPrintable(error));
+        QByteArray saved = plain(path);
+        QVERIFY(saved.contains("/Subtype /Ink"));
+        QVERIFY(saved.contains("/AP"));
+        QVERIFY(saved.contains("1 0 0 RG"));
+
+        // Changed in a later session, the stroke gets a new appearance: the
+        // old one must not linger.
+        const auto again = Document::load(path, QString(), &status);
+        QCOMPARE(status, Document::LoadStatus::Ok);
+        AnnotationData changed = again->annotations(0).first();
+        QCOMPARE(changed.id, ink.id);
+        changed.color = Qt::blue;
+        again->updateAnnotation(changed);
+        QVERIFY2(again->save(path, &error), qPrintable(error));
+        saved = plain(path);
+        QVERIFY(saved.contains("0 0 1 RG"));
+        QVERIFY(!saved.contains("1 0 0 RG"));
     }
 
     void links()

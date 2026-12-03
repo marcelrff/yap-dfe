@@ -1,4 +1,5 @@
 #include "document.h"
+#include "appearance.h"
 #include "redact.h"
 
 #include <QCryptographicHash>
@@ -869,8 +870,14 @@ bool Document::writeTo(const QString &path, QString *error)
     }
     if (!ok) {
         *error = tr("The document could not be written.");
+        return false;
     }
-    return ok;
+    char message[512] = {};
+    if (!addInkAppearances(QFile::encodeName(path).constData(), m_password.toUtf8().constData(), message, sizeof message)) {
+        // Still a valid file; only some viewers will not show the pen strokes.
+        qWarning("Cannot add ink appearances to %s: %s", qPrintable(path), message);
+    }
+    return true;
 }
 
 QString Document::workFile()

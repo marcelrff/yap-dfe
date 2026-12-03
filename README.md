@@ -111,6 +111,8 @@ open and brings it to the front. `--new-window` opens a separate one instead.
   recolour highlights) then act on all of them, and Ctrl+Z undoes it in one
   step.
 - Annotations are standard PDF annotations and show up in other viewers.
+  Pen strokes get an appearance stream (drawn by MuPDF) on saving, since
+  some viewers, Apple's Preview among them, show nothing without one.
 - Saving also repacks the file, without loss, when that makes it smaller.
   Signed, PDF/A, linearized and damaged files are never repacked, and the PDF
   version stays the same.

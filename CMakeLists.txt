@@ -19,6 +19,8 @@ pkg_check_modules(MUPDF REQUIRED IMPORTED_TARGET mupdf)
 add_library(yapdfe_core STATIC
     src/document.cpp
     src/document.h
+    src/appearance.cpp
+    src/appearance.h
     src/findbar.cpp
     src/findbar.h
     src/pdfview.cpp
