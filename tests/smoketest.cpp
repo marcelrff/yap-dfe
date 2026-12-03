@@ -4,6 +4,7 @@
 #include "document.h"
 #include "mainwindow.h"
 #include "pdfview.h"
+#include "redact.h"
 #include "singleinstance.h"
 #include "startpage.h"
 #include "tabpane.h"
@@ -60,6 +61,33 @@ private:
             p.fillRect(QRect(0, 0, writer.width(), writer.height() / 4), Qt::darkBlue);
             p.drawText(QRect(0, 0, writer.width(), writer.height()), Qt::AlignCenter, QStringLiteral("%1 %2").arg(label).arg(i + 1));
         }
+    }
+
+    // A PDF made of the given objects; the first is the catalog.
+    static bool writeRawPdf(const QString &path, const QByteArray &version, const QList<QByteArray> &objects)
+    {
+        QByteArray out = "%PDF-" + version + "\n";
+        QByteArray xref = "0000000000 65535 f \n";
+        for (int i = 0; i < objects.size(); ++i) {
+            xref += QByteArray::number(out.size()).rightJustified(10, '0') + " 00000 n \n";
+            out += QByteArray::number(i + 1) + " 0 obj\n" + objects.at(i) + "\nendobj\n";
+        }
+        const QByteArray size = QByteArray::number(objects.size() + 1);
+        const QByteArray start = QByteArray::number(out.size());
+        out += "xref\n0 " + size + "\n" + xref + "trailer\n<< /Size " + size + " /Root 1 0 R >>\nstartxref\n" + start + "\n%%EOF\n";
+        QFile f(path);
+        return f.open(QIODevice::WriteOnly) && f.write(out) == out.size();
+    }
+
+    static QByteArray stream(const QByteArray &data, const QByteArray &dict = {})
+    {
+        return "<< " + dict + " /Length " + QByteArray::number(data.size()) + " >>\nstream\n" + data + "\nendstream";
+    }
+
+    static QByteArray contentsOf(const QString &path)
+    {
+        QFile f(path);
+        return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray();
     }
 
     static QAction *action(MainWindow &w, const QString &text)
@@ -1654,6 +1682,139 @@ private Q_SLOTS:
         }
         QVERIFY2(doc->removeText(1, rects, &error), qPrintable(error));
         QCOMPARE(textOf(doc, 1), QStringLiteral("page"));
+    }
+
+    // The removed text must not survive anywhere in the file, not even in
+    // objects nothing refers to any more.
+    void removedTextIsGone()
+    {
+        const QString qpdf = QStandardPaths::findExecutable(QStringLiteral("qpdf"));
+        if (qpdf.isEmpty()) {
+            QSKIP("qpdf not installed");
+        }
+        const auto everything = [&](const QString &path) {
+            const QString plain = m_dir.filePath(QStringLiteral("plain.pdf"));
+            QFile::remove(plain);
+            QProcess::execute(qpdf, {QStringLiteral("--qdf"), QStringLiteral("--object-streams=disable"),
+                                     QStringLiteral("--preserve-unreferenced"), path, plain});
+            return contentsOf(plain);
+        };
+        const QByteArray square = "<< /Type /Annot /Subtype /Square /Rect [10 10 50 50] /C [1 0 0] >>";
+        for (const QByteArray &contents : {QByteArray("5 0 R"), QByteArray("[5 0 R 6 0 R]")}) {
+            const QString path = m_dir.filePath(QStringLiteral("secret.pdf"));
+            QVERIFY(writeRawPdf(path, "1.4",
+                                {"<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                                 "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents "
+                                     + contents + " /Annots [7 0 R 8 0 R] >>",
+                                 "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+                                 stream("BT /F1 24 Tf 72 700 Td (TOPSECRET) Tj ET"), stream("0 0 m 100 100 l S"), square, square}));
+            QVERIFY(everything(path).contains("TOPSECRET"));
+
+            const QString out = m_dir.filePath(QStringLiteral("secret-out.pdf"));
+            const double all[] = {0, 0, 1, 0.3};
+            char message[512] = {};
+            QVERIFY2(redactText(QFile::encodeName(path).constData(), "", 0, all, 1, QFile::encodeName(out).constData(), message,
+                                sizeof message),
+                     message);
+            const QByteArray left = everything(out);
+            QVERIFY(left.contains("/Page"));
+            QVERIFY(!left.contains("TOPSECRET"));
+            // Identical annotations stay separate objects.
+            QCOMPARE(left.count("/Subtype /Square"), 2);
+            QVERIFY(contentsOf(out).startsWith("%PDF-1.4"));
+
+            // The same through the document, after saving.
+            Document::LoadStatus status;
+            const auto doc = Document::load(path, QString(), &status);
+            QCOMPARE(status, Document::LoadStatus::Ok);
+            QString error;
+            QVERIFY2(doc->removeText(0, {QRectF(0, 0, 1, 0.3)}, &error), qPrintable(error));
+            QVERIFY2(doc->save(path, &error), qPrintable(error));
+            const QByteArray saved = everything(path);
+            QVERIFY(saved.contains("/Page"));
+            QVERIFY(!saved.contains("TOPSECRET"));
+        }
+    }
+
+    void compactOnSave_data()
+    {
+        QTest::addColumn<QByteArray>("version");
+        QTest::addColumn<QByteArray>("catalog"); // extra catalog entries
+        QTest::addColumn<QByteArray>("extra"); // object 4
+        QTest::addColumn<bool>("rewritten");
+        QTest::addColumn<bool>("objectStreams");
+
+        const QByteArray sig = "<< /Type /Sig /Filter /Adobe.PPKLite /SubFilter /adbe.pkcs7.detached /ByteRange [0 10 20 10] /Contents <00> >>";
+        const QByteArray form = "/AcroForm << /SigFlags 3 /Fields [4 0 R] >>";
+        QTest::newRow("1.7") << QByteArray("1.7") << QByteArray() << QByteArray("null") << true << true;
+        QTest::newRow("1.4") << QByteArray("1.4") << QByteArray() << QByteArray("null") << true << false;
+        QTest::newRow("signed") << QByteArray("1.7") << QByteArray("/Extra 4 0 R") << sig << false << false;
+        QTest::newRow("signed, direct") << QByteArray("1.7") << form << QByteArray("<< /FT /Sig /T (s) /V " + sig + " >>") << false << false;
+        QTest::newRow("PDF/A") << QByteArray("1.7") << QByteArray("/Metadata 4 0 R")
+                               << stream("<x:xmpmeta><pdfaid:part>2</pdfaid:part></x:xmpmeta>", "/Type /Metadata /Subtype /XML") << false
+                               << false;
+    }
+
+    void compactOnSave()
+    {
+        QFETCH(QByteArray, version);
+        QFETCH(QByteArray, catalog);
+        QFETCH(QByteArray, extra);
+        QFETCH(bool, rewritten);
+        QFETCH(bool, objectStreams);
+
+        // Uncompressed content and many small objects: there is room to save.
+        QList<QByteArray> objects{"<< /Type /Catalog /Pages 2 0 R /Many 5 0 R " + catalog + " >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                                  "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << >> /Contents 6 0 R >>", extra};
+        QByteArray many = "[";
+        for (int i = 0; i < 200; ++i) {
+            many += " " + QByteArray::number(7 + i) + " 0 R";
+        }
+        objects << many + " ]" << stream(QByteArray("0 0 m 100 100 l S\n").repeated(2000));
+        for (int i = 0; i < 200; ++i) {
+            objects << "<< /Number " + QByteArray::number(i) + " >>";
+        }
+        const QString path = m_dir.filePath(QStringLiteral("compact.pdf"));
+        QVERIFY(writeRawPdf(path, version, objects));
+        const QByteArray original = contentsOf(path);
+
+        Document::LoadStatus status;
+        const auto doc = Document::load(path, QString(), &status);
+        QCOMPARE(status, Document::LoadStatus::Ok);
+        AnnotationData note;
+        note.kind = AnnotationData::Kind::Note;
+        note.color = PdfView::noteColor();
+        note.contents = QStringLiteral("kept");
+        note.boundary = QRectF(0.5, 0.5, 0.03, 0.02);
+        doc->addAnnotation(note);
+        // Poppler embeds a font for this one, with a flaw that qpdf reports.
+        AnnotationData text;
+        text.kind = AnnotationData::Kind::Text;
+        text.color = Qt::black;
+        text.contents = QStringLiteral("typed");
+        text.boundary = QRectF(0.1, 0.1, 0.3, 0.05);
+        doc->addAnnotation(text);
+        QString error;
+        // Extracting does not repack: what the page has to look like.
+        const QString reference = m_dir.filePath(QStringLiteral("reference.pdf"));
+        QVERIFY2(doc->extractPages({0}, reference, &error), qPrintable(error));
+        QVERIFY2(doc->save(path, &error), qPrintable(error));
+
+        const QByteArray saved = contentsOf(path);
+        // Not rewritten means appended to: every original byte is still there.
+        QCOMPARE(!saved.startsWith(original), rewritten);
+        QCOMPARE(saved.size() < original.size(), rewritten);
+        QCOMPARE(saved.contains("/ObjStm"), objectStreams);
+        QVERIFY(saved.startsWith("%PDF-" + version));
+        QCOMPARE(QDir(m_dir.path()).entryList({QStringLiteral(".compact.pdf*")}, QDir::Files | QDir::Hidden).size(), 0);
+        const auto reloaded = Document::load(path, QString(), &status);
+        QCOMPARE(status, Document::LoadStatus::Ok);
+        QCOMPARE(reloaded->annotations(0).size(), 2);
+        QCOMPARE(reloaded->annotations(0).at(0).contents, QStringLiteral("kept"));
+        QCOMPARE(reloaded->annotations(0).at(1).contents, QStringLiteral("typed"));
+        const auto expected = Document::load(reference, QString(), &status);
+        QCOMPARE(status, Document::LoadStatus::Ok);
+        QVERIFY(reloaded->render(0, QSize(612, 792)) == expected->render(0, QSize(612, 792)));
     }
 
     void links()

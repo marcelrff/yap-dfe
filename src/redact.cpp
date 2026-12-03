@@ -66,6 +66,16 @@ bool redactText(const char *in, const char *password, int page, const double *re
         pdf_apply_redaction(ctx, annot, &opts);
 
         pdf_write_options wopts = pdf_default_write_options;
+        // The old page content is now an unused object. Without garbage
+        // collection it would be written too, removed text and all. Not level
+        // 3: that merges identical annotations into one shared object.
+        wopts.do_garbage = 1;
+        wopts.do_compress = 1;
+        wopts.do_compress_images = 1;
+        wopts.do_compress_fonts = 1;
+        // Object streams need PDF 1.5, as do cross-reference streams: use them
+        // only if the file already has the latter.
+        wopts.do_use_objstms = pdf_name_eq(ctx, pdf_dict_get(ctx, pdf_trailer(ctx, doc), PDF_NAME(Type)), PDF_NAME(XRef));
         pdf_save_document(ctx, doc, out, &wopts);
         ok = true;
     }

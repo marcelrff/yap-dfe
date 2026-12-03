@@ -18,7 +18,11 @@
 #include <poppler-link.h>
 #include <poppler-qt6.h>
 
+#include <qpdf/Buffer.hh>
+#include <qpdf/QPDF.hh>
 #include <qpdf/QPDFJob.hh>
+#include <qpdf/QPDFObjectHandle.hh>
+#include <qpdf/QPDFWriter.hh>
 
 #include <algorithm>
 #include <filesystem>
@@ -1041,6 +1045,90 @@ bool Document::loadPages(const QString &path)
 
 // --- saving -------------------------------------------------------------------
 
+namespace {
+// Whether qpdf has found anything wrong with the file. Poppler writes /Length
+// twice for the fonts of text annotations; that alone is harmless (a wrong
+// length would bring a warning of its own) and rewriting mends it.
+bool isDamaged(QPDF &pdf)
+{
+    const std::vector<QPDFExc> warnings = pdf.getWarnings(); // also clears them
+    return std::any_of(warnings.begin(), warnings.end(), [](const QPDFExc &w) {
+        return w.getMessageDetail().find("duplicated key /Length;") == std::string::npos;
+    });
+}
+
+// Whether rewriting the file's structure is safe. It is not for signed files
+// (a signature covers the exact bytes), PDF/A (strict about the structure),
+// linearized files (they would lose that) and damaged ones.
+bool canCompact(QPDF &pdf)
+{
+    if (pdf.isLinearized()) {
+        return false;
+    }
+    QPDFObjectHandle root = pdf.getRoot();
+    if (root.hasKey("/Perms")) {
+        return false;
+    }
+    QPDFObjectHandle metadata = root.getKey("/Metadata");
+    if (metadata.isStream()) {
+        const std::shared_ptr<Buffer> xmp = metadata.getStreamData(qpdf_dl_generalized);
+        if (QByteArrayView(xmp->getBuffer(), qsizetype(xmp->getSize())).contains("pdfaid")) {
+            return false;
+        }
+    }
+    for (QPDFObjectHandle &object : pdf.getAllObjects()) {
+        if (object.isDictionary()) {
+            // A signature is usually an object of its own, but may also sit
+            // directly in its form field.
+            QPDFObjectHandle value = object.getKey("/V");
+            if (object.hasKey("/ByteRange") || (value.isDictionary() && value.hasKey("/ByteRange"))) {
+                return false;
+            }
+        }
+    }
+    return !isDamaged(pdf);
+}
+
+// Poppler saves by appending to the original file. Rewrites `path` without
+// what that leaves behind, losslessly, if that is safe and makes it smaller.
+// Otherwise, or if anything goes wrong, the file stays as it is.
+void compactFile(const QString &path, const QString &password)
+{
+    // Next to the file, and readable only by the user, like the file itself.
+    QTemporaryFile temp(path + QStringLiteral(".XXXXXX"));
+    if (!temp.open()) {
+        return;
+    }
+    temp.close();
+    try {
+        QPDF pdf;
+        pdf.setSuppressWarnings(true);
+        pdf.processFile(QFile::encodeName(path).constData(), password.toUtf8().constData());
+        if (!canCompact(pdf)) {
+            return;
+        }
+        const PDFVersion version = pdf.getVersionAsPDFVersion();
+        const bool objectStreams = version.getMajor() > 1 || version.getMinor() >= 5;
+        QPDFWriter writer(pdf, QFile::encodeName(temp.fileName()).constData());
+        // Encryption is kept. So is the PDF version: object streams need 1.5.
+        writer.setObjectStreamMode(objectStreams ? qpdf_o_generate : qpdf_o_preserve);
+        writer.write();
+        if (isDamaged(pdf)) {
+            return;
+        }
+    } catch (const std::exception &e) {
+        qWarning("Not compacting %s: %s", qPrintable(path), e.what());
+        return;
+    }
+    const qint64 size = QFileInfo(temp.fileName()).size();
+    if (size <= 0 || size >= QFileInfo(path).size()) {
+        return;
+    }
+    std::error_code ec;
+    std::filesystem::rename(temp.fileName().toStdString(), path.toStdString(), ec);
+}
+} // namespace
+
 bool Document::save(const QString &path, QString *error)
 {
     QFileInfo info(path);
@@ -1063,6 +1151,7 @@ bool Document::save(const QString &path, QString *error)
         QFile::remove(tempName);
         return false;
     }
+    compactFile(tempName, m_password);
 
     const QFile::Permissions permissions = info.exists()
         ? info.permissions()

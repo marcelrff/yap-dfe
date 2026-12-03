@@ -111,6 +111,9 @@ open and brings it to the front. `--new-window` opens a separate one instead.
   recolour highlights) then act on all of them, and Ctrl+Z undoes it in one
   step.
 - Annotations are standard PDF annotations and show up in other viewers.
+- Saving also repacks the file, without loss, when that makes it smaller.
+  Signed, PDF/A, linearized and damaged files are never repacked, and the PDF
+  version stays the same.
 - Remove Selected Text (Shift+Del, or right-click a selection) deletes the
   selected characters from the PDF itself: they cannot be copied, searched
   or recovered afterwards. Nothing moves up to fill the gap; images, lines
