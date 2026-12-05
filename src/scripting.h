@@ -69,6 +69,8 @@ public:
 
 Q_SIGNALS:
     // A script asks `view` (the one last used) to show a page or open a URL.
+    // Handle urlRequested queued: opening may ask the user, and the script
+    // must not run on (with the clock ticking) while that dialog is up.
     void pageRequested(QWidget *view, int page);
     void urlRequested(QWidget *view, const QUrl &url);
 

@@ -140,7 +140,8 @@ the view or its tab is hidden.
 - Scripts can only do that: they have no access to files or the network, a
   web page opens only in answer to a click, an alert never blocks, and a
   script that runs for more than two seconds is stopped along with the rest
-  of that document's scripts.
+  of that document's scripts. There are no promises, whose callbacks would
+  escape that limit.
 - What scripts show or hide is never saved and does not count as a change.
 - View ▸ Run Document Scripts switches all of this off (and on), and is
   remembered.

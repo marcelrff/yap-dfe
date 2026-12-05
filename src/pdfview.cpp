@@ -230,11 +230,15 @@ PdfView::PdfView(std::shared_ptr<Document> doc, QWidget *parent)
                 jumpTo(page);
             }
         });
-        connect(m_scripts, &ScriptHost::urlRequested, this, [this](QWidget *view, const QUrl &url) {
-            if (view == this) {
-                urlOpener(this, url);
-            }
-        });
+        // Queued: opening may ask first, and the script must not wait on that.
+        connect(
+            m_scripts, &ScriptHost::urlRequested, this,
+            [this](QWidget *view, const QUrl &url) {
+                if (view == this) {
+                    urlOpener(this, url);
+                }
+            },
+            Qt::QueuedConnection);
     }
 
     relayout();

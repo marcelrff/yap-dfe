@@ -14,6 +14,8 @@
 #include <condition_variable>
 #include <mutex>
 #include <thread>
+#include <tuple>
+#include <utility>
 
 Q_LOGGING_CATEGORY(lcScripts, "yapdfe.scripts", QtWarningMsg)
 
@@ -27,7 +29,9 @@ QSet<ScriptHost *> &hosts()
 }
 
 // Interrupts the engine a script runs in once it has run for too long. All
-// scripts run on the GUI thread, so one is watched at a time.
+// scripts run on the GUI thread, so one is watched at a time; should one
+// script lead to another (in another document, say), the inner one is
+// watched until it ends, then the outer one again, with its own deadline.
 class Watchdog
 {
 public:
@@ -40,6 +44,9 @@ public:
     void arm(QJSEngine *engine, int ms)
     {
         std::lock_guard lock(m_mutex);
+        if (m_engine) {
+            m_outer.append({m_engine, m_deadline});
+        }
         m_engine = engine;
         m_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
         m_wake.notify_one();
@@ -48,7 +55,12 @@ public:
     void disarm()
     {
         std::lock_guard lock(m_mutex);
-        m_engine = nullptr;
+        if (m_outer.isEmpty()) {
+            m_engine = nullptr;
+        } else {
+            std::tie(m_engine, m_deadline) = m_outer.takeLast();
+            m_wake.notify_one();
+        }
     }
 
     ~Watchdog()
@@ -83,8 +95,9 @@ private:
 
     std::mutex m_mutex;
     std::condition_variable m_wake;
-    QJSEngine *m_engine = nullptr;
+    QJSEngine *m_engine = nullptr; // the one watched, if any
     std::chrono::steady_clock::time_point m_deadline;
+    QList<std::pair<QJSEngine *, std::chrono::steady_clock::time_point>> m_outer; // to watch again after
     bool m_quit = false;
     std::thread m_thread;
 };
@@ -111,6 +124,11 @@ const char *Prelude = R"JS(
         set hidden(h) { b.setFieldVisible(this.__name, !h); },
         setFocus: function () {}
     };
+
+    // Promise callbacks run later, from the event loop, where the watchdog
+    // cannot see them. Without the constructor there is no way to make one:
+    // this engine has no async functions and no import().
+    delete g.Promise;
 
     g.display = display;
     g.getField = function (name) {
@@ -338,6 +356,9 @@ bool ScriptHost::ensureEngine()
 
 void ScriptHost::execute(std::function<QJSValue()> work)
 {
+    if (!m_engine) {
+        return; // stopped since this was lined up
+    }
     if (m_running) {
         // A script caused this (e.g. by going to another page): run it after.
         m_queue.append(std::move(work));
@@ -349,7 +370,7 @@ void ScriptHost::execute(std::function<QJSValue()> work)
     Watchdog::instance().disarm();
     m_running = false;
 
-    if (m_engine->isInterrupted()) {
+    if (m_engine && m_engine->isInterrupted()) {
         m_stopped = true;
         stop();
         alertHandler(m_view, m_doc->fileName(),

@@ -2079,9 +2079,11 @@ private Q_SLOTS:
         QVERIFY(urls.isEmpty()); // a timer may not open web pages
 
         // A click: mouse down, then mouse up, which may open one.
+        // Opening it waits until the script is done.
         QTest::mouseClick(v->viewport(), Qt::LeftButton, Qt::ShiftModifier, centre);
         QVERIFY(alerts.contains(QStringLiteral("down true anm")));
-        QCOMPARE(urls, QList<QUrl>{QUrl(QStringLiteral("https://example.org/click"))});
+        QVERIFY(urls.isEmpty());
+        QTRY_COMPARE(urls, QList<QUrl>{QUrl(QStringLiteral("https://example.org/click"))});
         QVERIFY(!v->hasTextSelection());
 
         // The button stops the timer on the blue frame.
@@ -2134,6 +2136,59 @@ private Q_SLOTS:
         QVERIFY(alerts.first().contains(QStringLiteral("too long")));
         QTest::mouseClick(v->viewport(), Qt::LeftButton, Qt::ShiftModifier, centre);
         QCOMPARE(alerts.size(), 1);
+    }
+
+    // A runaway script among several: those after it do not run (and must
+    // not crash). And there are no promises, whose callbacks would run
+    // where the time limit does not reach.
+    void scriptLimits()
+    {
+        const auto action = [](const QByteArray &js) {
+            return "<< /S /JavaScript /JS " + js + " 0 R >>";
+        };
+        const auto document = [&](const QByteArray &first, const QByteArray &second, const QByteArray &open) {
+            return QList<QByteArray>{
+                "<< /Type /Catalog /Pages 2 0 R /Names << /JavaScript << /Names [(a) " + action("5") + " (b) " + action("6")
+                    + "] >> >> >>",
+                "<< /Type /Pages /Count 1 /Kids [3 0 R] >>",
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /AA << /O " + action("7") + " >> >>",
+                stream(""),
+                stream(first),
+                stream(second),
+                stream(open),
+            };
+        };
+        const QString runaway = m_dir.filePath(QStringLiteral("runaway.pdf"));
+        QVERIFY(writeRawPdf(runaway, "1.5", document("while (true) {}", "app.alert('second')", "app.alert('open')")));
+        const QString promises = m_dir.filePath(QStringLiteral("promises.pdf"));
+        QVERIFY(writeRawPdf(promises, "1.5",
+                            document("var kinds = typeof Promise;", "try { kinds += ' ' + typeof Promise.resolve(1); } catch (e) {}",
+                                     "app.alert(kinds)")));
+
+        QStringList alerts;
+        const auto savedAlert = ScriptHost::alertHandler;
+        const int savedLimit = ScriptHost::timeLimitMs;
+        const auto restore = qScopeGuard([&] {
+            ScriptHost::alertHandler = savedAlert;
+            ScriptHost::timeLimitMs = savedLimit;
+        });
+        ScriptHost::alertHandler = [&](QWidget *, const QString &, const QString &message) -> QWidget * {
+            alerts << message;
+            return nullptr;
+        };
+        ScriptHost::timeLimitMs = 200;
+
+        Fixture f;
+        f.window.openFile(runaway);
+        const auto doc = f.left->currentView()->document();
+        QTRY_VERIFY(doc->scriptHost()->isStopped());
+        QTest::qWait(50);
+        QCOMPARE(alerts.size(), 1);
+        QVERIFY(alerts.first().contains(QStringLiteral("too long")));
+
+        alerts.clear();
+        f.window.openFile(promises);
+        QTRY_COMPARE(alerts, QStringList{QStringLiteral("undefined")});
     }
 
     void statusFollowsScrolledPane()
