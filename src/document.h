@@ -9,6 +9,7 @@
 #include <QRectF>
 #include <QSizeF>
 #include <QString>
+#include <QStringList>
 #include <QTemporaryDir>
 #include <QUndoStack>
 
@@ -19,8 +20,11 @@
 
 namespace Poppler {
 class Document;
+class FormField;
 class Page;
 }
+
+class ScriptHost;
 
 // One annotation, as plain data. All geometry is normalised to the page:
 // (0,0) is the top-left corner, (1,1) the bottom-right.
@@ -70,6 +74,17 @@ struct LinkData {
     Action action = Action::None;
 };
 
+// A form field widget that runs JavaScript when clicked.
+struct WidgetData {
+    QString name; // the field's fully qualified name
+    int id = 0; // unique within the document
+    QRectF area; // normalised
+    bool visible = true;
+    QString tip; // the field's description, if any
+    QString mouseDown; // scripts run on pressing and releasing the button
+    QString mouseUp; //   over it; either may be empty
+};
+
 // A loaded PDF. One instance is shared by every view showing the same file.
 // Lives on the GUI thread; render() may be called from any thread. Every
 // annotation change goes through the undo stack, whose clean state is the
@@ -90,8 +105,9 @@ public:
     int pageCount() const { return m_pageCount.load(); } // thread-safe
     QSizeF pageSize(int page) const { return m_sizes.at(page); } // in points
 
-    // Renders a whole page into an image of exactly pixelSize. Thread-safe.
-    QImage render(int page, QSize pixelSize);
+    // Renders a page into an image of exactly pixelSize, or only `region`
+    // (pixels within that image) of it. Thread-safe.
+    QImage render(int page, QSize pixelSize, const QRect &region = QRect());
 
     // Text and annotations of a page. These load on demand and may wait for a
     // render in progress; the cached*() variants never block and return null
@@ -102,6 +118,35 @@ public:
     bool cachedAnnotations(int page, QList<AnnotationData> *out) const;
     QList<LinkData> links(int page);
     bool cachedLinks(int page, QList<LinkData> *out) const;
+
+    // Widgets with click scripts, topmost last. Like links: loaded with the
+    // page, cachedWidgets() never blocks.
+    QList<WidgetData> widgets(int page);
+    bool cachedWidgets(int page, QList<WidgetData> *out) const;
+    // The scripts to run when a page comes into view and when it leaves;
+    // false until the page has been loaded.
+    bool cachedPageScripts(int page, QStringList *open, QStringList *close) const;
+
+    // --- what document scripts work with (GUI thread) ---
+    // Whether the file has scripts or form fields at all: the script host
+    // exists only then, and is null otherwise.
+    bool hasScripts() const { return m_hasScripts; }
+    ScriptHost *scriptHost();
+    QStringList documentScripts(); // the document-level ones, run first
+    struct FieldInfo {
+        QString type; // as Acrobat names it: "button", "text", ...
+        int page = 0;
+        QRectF area; // normalised, of the first widget
+        bool visible = true;
+        QString value; // text fields only
+        QString tip;
+    };
+    std::optional<FieldInfo> field(const QString &name);
+    // Shows or hides every widget of a field. This is not an edit: it is
+    // not undone, does not make the document modified and is never saved.
+    bool setFieldVisible(const QString &name, bool visible);
+    // Puts every field back as the file has it.
+    void resetFields();
 
     // Where `text` occurs on a page. Each match is one normalised rectangle,
     // or two when it runs over a line end (hyphenated words). Thread-safe.
@@ -148,6 +193,9 @@ Q_SIGNALS:
     // The pages were replaced (removed, or such a removal undone): page
     // numbers, sizes and everything cached per page are no longer valid.
     void pagesChanged();
+    // A script showed or hid something there (normalised): that part of the
+    // page must be re-rendered.
+    void areaChanged(int page, const QRectF &area);
 
 private:
     friend class AnnotationCommand;
@@ -162,6 +210,16 @@ private:
     bool loadPages(const QString &path); // swaps in another file's pages
     void refreshAnnotations(int page, const Poppler::Page &p); // m_mutex held
     void primeCaches(int page, const Poppler::Page &p); // m_mutex held
+    struct PageForms {
+        QList<WidgetData> widgets;
+        QStringList open, close;
+    };
+    PageForms readForms(const Poppler::Page &p); // m_mutex held
+    struct FieldWidget {
+        int page;
+        std::shared_ptr<Poppler::FormField> field;
+    };
+    const QList<FieldWidget> &fieldWidgets(const QString &name); // m_mutex held
 
     QString m_path;
     QString m_password;
@@ -176,6 +234,19 @@ private:
     QHash<int, std::shared_ptr<const PageText>> m_text;
     QHash<int, QList<AnnotationData>> m_annots;
     QHash<int, QList<LinkData>> m_links;
+    QHash<int, PageForms> m_forms;
+
+    // Fields for scripts: every widget by field name, built on first use,
+    // and how the file has each widget a script showed or hid (by id).
+    bool m_hasScripts = false;
+    bool m_fieldsIndexed = false;
+    QHash<QString, QList<FieldWidget>> m_fields;
+    struct Shown {
+        FieldWidget widget;
+        bool inFile; // whether the file shows it
+    };
+    QHash<int, Shown> m_fileVisibility;
+    std::unique_ptr<ScriptHost> m_scripts;
 
     QUndoStack m_undo;
 };

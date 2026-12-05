@@ -19,6 +19,7 @@
 #include <optional>
 
 class InlineEditor;
+class ScriptHost;
 
 // Continuous-scroll view of one document. Pages are rendered on worker
 // threads and cached; a stale image is shown scaled while a sharp one is
@@ -171,7 +172,7 @@ private:
         QList<QRectF> rects;
         QList<QPointF> stroke = {}; // Ink: the pen stroke
     };
-    enum class Drag { None, Pan, SelectText, PendingAnnot, MoveAnnot, PendingLink, Draw, Band };
+    enum class Drag { None, Pan, SelectText, PendingAnnot, MoveAnnot, PendingLink, PendingWidget, Draw, Band };
     using AnnotKey = QPair<int, QString>; // page, id
 
     double pxPerPoint() const;
@@ -189,6 +190,11 @@ private:
     void startRenders();
     void onPageChanged(int page);
     void onPagesChanged();
+    // A script changed part of a page: render just that part again.
+    void onAreaChanged(int page, const QRectF &area);
+    void startPatch(int page);
+    // Tells the script host which pages are in view.
+    void reportPages();
 
     // geometry helpers
     bool locate(QPoint viewportPos, int *page, QPointF *normalised) const;
@@ -204,6 +210,9 @@ private:
     std::optional<LinkData> linkAt(int page, QPointF normalised, bool blocking) const;
     void scrollTo(int page, double left, double top);
     void restorePosition(const Anchor &anchor);
+
+    // form widgets with scripts
+    std::optional<WidgetData> widgetAt(int page, QPointF normalised, bool blocking) const;
 
     // annotations
     std::optional<AnnotationData> annotationAt(int page, QPointF normalised, bool blocking) const;
@@ -238,6 +247,11 @@ private:
     QHash<int, Pending> m_pending;
     QHash<int, QList<Overlay>> m_overlays;
     QTimer m_renderTimer;
+    QHash<int, QRectF> m_dirtyAreas; // normalised, per page: to render again
+    QSet<int> m_patching; // pages with such a render on its way
+    QTimer m_patchTimer; // starts them once the script is done
+
+    ScriptHost *m_scripts = nullptr; // null if the document has none
 
     Tool m_tool = Tool::Select;
     QColor m_toolColor;
@@ -248,6 +262,8 @@ private:
     QPoint m_panLast;
     std::optional<AnnotationData> m_pressAnnot;
     std::optional<LinkData> m_pressLink;
+    std::optional<WidgetData> m_pressWidget;
+    int m_pressWidgetPage = -1;
     int m_strokePage = -1; // the pen stroke being drawn
     QList<QPointF> m_stroke; // normalised
 

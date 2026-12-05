@@ -1,6 +1,7 @@
 #include "document.h"
 #include "appearance.h"
 #include "redact.h"
+#include "scripting.h"
 
 #include <QCryptographicHash>
 #include <QRegularExpression>
@@ -16,6 +17,7 @@
 
 #include <poppler-annotation.h>
 #include <poppler-converter.h>
+#include <poppler-form.h>
 #include <poppler-link.h>
 #include <poppler-qt6.h>
 
@@ -214,6 +216,46 @@ PageText readText(const Poppler::Page &page, QSizeF pt)
     return chars;
 }
 
+// The code of a JavaScript action; empty for any other kind, or none.
+QString scriptOf(const std::unique_ptr<Poppler::Link> &link)
+{
+    if (!link || link->linkType() != Poppler::Link::JavaScript) {
+        return {};
+    }
+    return static_cast<const Poppler::LinkJavaScript *>(link.get())->script();
+}
+
+void appendScript(QStringList *list, const std::unique_ptr<Poppler::Link> &link)
+{
+    const QString code = scriptOf(link);
+    if (!code.trimmed().isEmpty()) {
+        list->append(code);
+    }
+}
+
+QString fieldType(const Poppler::FormField &f)
+{
+    switch (f.type()) {
+    case Poppler::FormField::FormButton:
+        switch (static_cast<const Poppler::FormFieldButton &>(f).buttonType()) {
+        case Poppler::FormFieldButton::CheckBox:
+            return QStringLiteral("checkbox");
+        case Poppler::FormFieldButton::Radio:
+            return QStringLiteral("radiobutton");
+        default:
+            return QStringLiteral("button");
+        }
+    case Poppler::FormField::FormText:
+        return QStringLiteral("text");
+    case Poppler::FormField::FormChoice:
+        return static_cast<const Poppler::FormFieldChoice &>(f).choiceType() == Poppler::FormFieldChoice::ComboBox ? QStringLiteral("combobox")
+                                                                                                                      : QStringLiteral("listbox");
+    case Poppler::FormField::FormSignature:
+        return QStringLiteral("signature");
+    }
+    return {};
+}
+
 QList<LinkData> readLinks(const Poppler::Page &page, Poppler::Document &doc)
 {
     QList<LinkData> links;
@@ -380,6 +422,7 @@ std::shared_ptr<Document> Document::load(const QString &path, const QString &pas
         *status = LoadStatus::Failed;
         return nullptr;
     }
+    result->m_hasScripts = !doc->scripts().isEmpty() || doc->formType() == Poppler::Document::AcroForm;
     result->m_doc = std::move(doc);
     result->m_password = password;
     result->m_pageCount = n;
@@ -392,7 +435,7 @@ QString Document::fileName() const
     return QFileInfo(m_path).fileName();
 }
 
-QImage Document::render(int page, QSize pixelSize)
+QImage Document::render(int page, QSize pixelSize, const QRect &region)
 {
     if (page < 0 || pixelSize.isEmpty()) {
         return {};
@@ -408,7 +451,8 @@ QImage Document::render(int page, QSize pixelSize)
     const QSizeF pt = m_sizes.at(page);
     const double xres = 72.0 * pixelSize.width() / pt.width();
     const double yres = 72.0 * pixelSize.height() / pt.height();
-    QImage image = p->renderToImage(xres, yres, 0, 0, pixelSize.width(), pixelSize.height());
+    const QRect r = region.isNull() ? QRect(QPoint(0, 0), pixelSize) : region;
+    QImage image = p->renderToImage(xres, yres, r.x(), r.y(), r.width(), r.height());
     // The page is about to be looked at: get its text and annotations ready
     // here so the GUI thread does not have to wait for them later.
     primeCaches(page, *p);
@@ -419,12 +463,13 @@ QImage Document::render(int page, QSize pixelSize)
 
 void Document::primeCaches(int page, const Poppler::Page &p)
 {
-    bool haveText, haveAnnots, haveLinks;
+    bool haveText, haveAnnots, haveLinks, haveForms;
     {
         QMutexLocker cache(&m_cacheMutex);
         haveText = m_text.contains(page);
         haveAnnots = m_annots.contains(page);
         haveLinks = m_links.contains(page);
+        haveForms = m_forms.contains(page);
     }
     if (!haveText) {
         auto text = std::make_shared<const PageText>(readText(p, m_sizes.at(page)));
@@ -439,6 +484,46 @@ void Document::primeCaches(int page, const Poppler::Page &p)
         QMutexLocker cache(&m_cacheMutex);
         m_links.insert(page, std::move(links));
     }
+    if (!haveForms) {
+        PageForms forms = m_hasScripts ? readForms(p) : PageForms();
+        QMutexLocker cache(&m_cacheMutex);
+        m_forms.insert(page, std::move(forms));
+    }
+}
+
+Document::PageForms Document::readForms(const Poppler::Page &p)
+{
+    PageForms forms;
+    appendScript(&forms.open, p.action(Poppler::Page::Opening));
+    QStringList visible, invisible, closing;
+    for (const std::unique_ptr<Poppler::FormField> &f : p.formFields()) {
+        appendScript(&forms.open, f->additionalAction(Poppler::Annotation::PageOpeningAction));
+        appendScript(&visible, f->additionalAction(Poppler::Annotation::PageVisibleAction));
+        appendScript(&invisible, f->additionalAction(Poppler::Annotation::PageInvisibleAction));
+        appendScript(&closing, f->additionalAction(Poppler::Annotation::PageClosingAction));
+
+        WidgetData w;
+        w.mouseDown = scriptOf(f->additionalAction(Poppler::Annotation::MousePressedAction));
+        w.mouseUp = scriptOf(f->additionalAction(Poppler::Annotation::MouseReleasedAction));
+        if (w.mouseUp.isEmpty()) {
+            // A plain action (/A) runs on release too.
+            w.mouseUp = scriptOf(f->activationAction());
+        }
+        if (w.mouseDown.isEmpty() && w.mouseUp.isEmpty()) {
+            continue;
+        }
+        w.name = f->fullyQualifiedName();
+        w.id = f->id();
+        w.area = f->rect().normalized();
+        w.visible = f->isVisible();
+        w.tip = f->uiName();
+        forms.widgets.append(w);
+    }
+    // Shown means opened, then visible; hidden the reverse.
+    forms.open += visible;
+    forms.close = invisible + closing;
+    appendScript(&forms.close, p.action(Poppler::Page::Closing));
+    return forms;
 }
 
 void Document::refreshAnnotations(int page, const Poppler::Page &p)
@@ -553,6 +638,185 @@ QList<LinkData> Document::links(int page)
     lock.unlock();
     cachedLinks(page, &list);
     return list;
+}
+
+bool Document::cachedWidgets(int page, QList<WidgetData> *out) const
+{
+    QMutexLocker cache(&m_cacheMutex);
+    const auto it = m_forms.constFind(page);
+    if (it == m_forms.constEnd()) {
+        return false;
+    }
+    *out = it->widgets;
+    return true;
+}
+
+QList<WidgetData> Document::widgets(int page)
+{
+    QList<WidgetData> list;
+    if (cachedWidgets(page, &list)) {
+        return list;
+    }
+    QMutexLocker lock(&m_mutex);
+    if (const std::unique_ptr<Poppler::Page> p = m_doc->page(page)) {
+        primeCaches(page, *p);
+    }
+    lock.unlock();
+    cachedWidgets(page, &list);
+    return list;
+}
+
+bool Document::cachedPageScripts(int page, QStringList *open, QStringList *close) const
+{
+    QMutexLocker cache(&m_cacheMutex);
+    const auto it = m_forms.constFind(page);
+    if (it == m_forms.constEnd()) {
+        return false;
+    }
+    *open = it->open;
+    *close = it->close;
+    return true;
+}
+
+// --- fields, for scripts ----------------------------------------------------
+
+ScriptHost *Document::scriptHost()
+{
+    if (!m_hasScripts) {
+        return nullptr;
+    }
+    if (!m_scripts) {
+        m_scripts = std::make_unique<ScriptHost>(this);
+    }
+    return m_scripts.get();
+}
+
+QStringList Document::documentScripts()
+{
+    QMutexLocker lock(&m_mutex);
+    return m_doc->scripts();
+}
+
+const QList<Document::FieldWidget> &Document::fieldWidgets(const QString &name)
+{
+    if (!m_fieldsIndexed) {
+        m_fieldsIndexed = true;
+        for (int i = 0; i < m_doc->numPages(); ++i) {
+            const std::unique_ptr<Poppler::Page> p = m_doc->page(i);
+            if (!p) {
+                continue;
+            }
+            for (std::unique_ptr<Poppler::FormField> &f : p->formFields()) {
+                const QString fq = f->fullyQualifiedName();
+                m_fields[fq].append({i, std::shared_ptr<Poppler::FormField>(std::move(f))});
+            }
+        }
+    }
+    static const QList<FieldWidget> none;
+    const auto it = m_fields.constFind(name);
+    return it == m_fields.constEnd() ? none : *it;
+}
+
+std::optional<Document::FieldInfo> Document::field(const QString &name)
+{
+    QMutexLocker lock(&m_mutex);
+    const QList<FieldWidget> &list = fieldWidgets(name);
+    if (list.isEmpty()) {
+        return std::nullopt;
+    }
+    const Poppler::FormField &f = *list.first().field;
+    FieldInfo info;
+    info.type = fieldType(f);
+    info.page = list.first().page;
+    info.area = f.rect().normalized();
+    info.visible = f.isVisible();
+    info.tip = f.uiName();
+    if (f.type() == Poppler::FormField::FormText) {
+        info.value = static_cast<const Poppler::FormFieldText &>(f).text();
+    }
+    return info;
+}
+
+bool Document::setFieldVisible(const QString &name, bool visible)
+{
+    QList<QPair<int, QRectF>> changed;
+    QSet<int> ids;
+    {
+        QMutexLocker lock(&m_mutex);
+        const QList<FieldWidget> &list = fieldWidgets(name);
+        if (list.isEmpty()) {
+            return false;
+        }
+        for (const FieldWidget &w : list) {
+            if (w.field->isVisible() == visible) {
+                continue;
+            }
+            const int id = w.field->id();
+            // Either it now differs from the file, or it is back to that.
+            if (!m_fileVisibility.remove(id)) {
+                m_fileVisibility.insert(id, {w, !visible});
+            }
+            w.field->setVisible(visible);
+            changed.append({w.page, w.field->rect().normalized()});
+            ids.insert(id);
+        }
+    }
+    if (changed.isEmpty()) {
+        return true;
+    }
+    {
+        QMutexLocker cache(&m_cacheMutex);
+        for (const auto &[page, area] : std::as_const(changed)) {
+            const auto it = m_forms.find(page);
+            if (it == m_forms.end()) {
+                continue;
+            }
+            for (WidgetData &w : it->widgets) {
+                if (ids.contains(w.id)) {
+                    w.visible = visible;
+                }
+            }
+        }
+    }
+    for (const auto &[page, area] : std::as_const(changed)) {
+        Q_EMIT areaChanged(page, area);
+    }
+    return true;
+}
+
+void Document::resetFields()
+{
+    struct Restored {
+        int page, id;
+        QRectF area;
+        bool visible;
+    };
+    QList<Restored> restored;
+    {
+        QMutexLocker lock(&m_mutex);
+        for (const Shown &s : std::as_const(m_fileVisibility)) {
+            s.widget.field->setVisible(s.inFile);
+            restored.append({s.widget.page, s.widget.field->id(), s.widget.field->rect().normalized(), s.inFile});
+        }
+        m_fileVisibility.clear();
+    }
+    {
+        QMutexLocker cache(&m_cacheMutex);
+        for (const Restored &r : std::as_const(restored)) {
+            const auto it = m_forms.find(r.page);
+            if (it == m_forms.end()) {
+                continue;
+            }
+            for (WidgetData &w : it->widgets) {
+                if (w.id == r.id) {
+                    w.visible = r.visible;
+                }
+            }
+        }
+    }
+    for (const Restored &r : std::as_const(restored)) {
+        Q_EMIT areaChanged(r.page, r.area);
+    }
 }
 
 QList<QList<QRectF>> Document::search(int page, const QString &text, bool caseSensitive)
@@ -863,10 +1127,18 @@ bool Document::writeTo(const QString &path, QString *error)
     bool ok;
     {
         QMutexLocker lock(&m_mutex);
+        // What scripts showed or hid is not part of the document: write the
+        // fields as the file has them.
+        for (const Shown &s : std::as_const(m_fileVisibility)) {
+            s.widget.field->setVisible(s.inFile);
+        }
         const std::unique_ptr<Poppler::PDFConverter> converter = m_doc->pdfConverter();
         converter->setOutputFileName(path);
         converter->setPDFOptions(Poppler::PDFConverter::WithChanges);
         ok = converter->convert();
+        for (const Shown &s : std::as_const(m_fileVisibility)) {
+            s.widget.field->setVisible(!s.inFile);
+        }
     }
     if (!ok) {
         *error = tr("The document could not be written.");
@@ -1038,6 +1310,11 @@ bool Document::loadPages(const QString &path)
     }
     {
         QMutexLocker lock(&m_mutex);
+        // The fields belong to the old pages; the new ones come from a file
+        // written with every field as it was in the original.
+        m_fileVisibility.clear();
+        m_fields.clear();
+        m_fieldsIndexed = false;
         m_doc = std::move(doc);
         m_sizes = sizes;
         m_pageCount = sizes.size();
@@ -1045,6 +1322,10 @@ bool Document::loadPages(const QString &path)
         m_text.clear();
         m_annots.clear();
         m_links.clear();
+        m_forms.clear();
+    }
+    if (m_scripts) {
+        m_scripts->reset();
     }
     Q_EMIT pagesChanged();
     return true;

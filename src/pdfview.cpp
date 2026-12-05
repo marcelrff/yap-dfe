@@ -1,4 +1,5 @@
 #include "pdfview.h"
+#include "scripting.h"
 
 #include <QApplication>
 #include <QClipboard>
@@ -212,12 +213,42 @@ PdfView::PdfView(std::shared_ptr<Document> doc, QWidget *parent)
     connect(&m_renderTimer, &QTimer::timeout, this, &PdfView::startRenders);
     connect(m_doc.get(), &Document::pageChanged, this, &PdfView::onPageChanged);
     connect(m_doc.get(), &Document::pagesChanged, this, &PdfView::onPagesChanged);
+    connect(m_doc.get(), &Document::areaChanged, this, &PdfView::onAreaChanged);
+    m_patchTimer.setSingleShot(true);
+    connect(&m_patchTimer, &QTimer::timeout, this, [this] {
+        for (const int page : m_dirtyAreas.keys()) {
+            if (!m_patching.contains(page)) {
+                startPatch(page);
+            }
+        }
+    });
+
+    m_scripts = m_doc->scriptHost();
+    if (m_scripts) {
+        connect(m_scripts, &ScriptHost::pageRequested, this, [this](QWidget *view, int page) {
+            if (view == this) {
+                jumpTo(page);
+            }
+        });
+        connect(m_scripts, &ScriptHost::urlRequested, this, [this](QWidget *view, const QUrl &url) {
+            if (view == this) {
+                urlOpener(this, url);
+            }
+        });
+    }
 
     relayout();
 }
 
 PdfView::~PdfView()
 {
+    // The pages this view shows may close now; what their scripts do must
+    // not come back to a view half torn down.
+    disconnect(m_doc.get(), nullptr, this, nullptr);
+    if (m_scripts) {
+        disconnect(m_scripts, nullptr, this, nullptr);
+        m_scripts->removeView(this);
+    }
     for (const Pending &p : std::as_const(m_pending)) {
         p.cancel->store(true);
     }
@@ -562,6 +593,7 @@ void PdfView::requestRenders(int delayMs)
 
 void PdfView::startRenders()
 {
+    reportPages();
     if (!isVisible() || m_rects.isEmpty()) {
         return;
     }
@@ -622,6 +654,7 @@ void PdfView::startRenders()
                 m_stale.remove(page);
                 m_overlays.remove(page); // the image now shows them itself
                 viewport()->update();
+                reportPages(); // the page's scripts are known now
             }
         });
         watcher->setFuture(QtConcurrent::run([doc = m_doc, page, size, cancel, dark = m_dark] {
@@ -838,12 +871,14 @@ void PdfView::onPagesChanged()
     m_cache.clear();
     m_stale.clear();
     m_overlays.clear();
+    m_dirtyAreas.clear();
     if (m_editor) {
         finishEditor(false);
     }
     m_drag = Drag::None;
     m_pressAnnot.reset();
     m_pressLink.reset();
+    m_pressWidget.reset();
     clearTextSelection();
     selectAnnotation(-1, QString());
     m_back.clear();
@@ -869,6 +904,101 @@ void PdfView::onPagesChanged()
     Q_EMIT searchChanged();
     viewport()->update();
     requestRenders(0);
+}
+
+void PdfView::onAreaChanged(int page, const QRectF &area)
+{
+    if (m_pending.contains(page)) {
+        // The render on its way may have started before the change.
+        onPageChanged(page);
+        return;
+    }
+    if (!m_cache.contains(page) || m_stale.contains(page)) {
+        return; // the next render shows it anyway
+    }
+    // Wait for the script to finish: hiding one frame and showing the next
+    // is one render, not two.
+    m_dirtyAreas[page] = m_dirtyAreas.value(page).united(area);
+    m_patchTimer.start(0);
+}
+
+void PdfView::startPatch(int page)
+{
+    const QRectF area = m_dirtyAreas.take(page);
+    const auto it = m_cache.constFind(page);
+    if (it == m_cache.constEnd() || m_stale.contains(page) || m_pending.contains(page) || area.isEmpty()) {
+        return;
+    }
+    const QSize size = it->size();
+    const QRect region = QRectF(area.x() * size.width(), area.y() * size.height(), area.width() * size.width(), area.height() * size.height())
+                             .toAlignedRect()
+                             .adjusted(-1, -1, 1, 1)
+                             .intersected(QRect(QPoint(0, 0), size));
+    if (region.isEmpty()) {
+        return;
+    }
+    // A different key when the patch arrives: the image was replaced, and
+    // the new one is at least as recent as the patch.
+    const qint64 key = it->cacheKey();
+    m_patching.insert(page);
+    auto *watcher = new QFutureWatcher<QImage>(this);
+    connect(watcher, &QFutureWatcher<QImage>::finished, this, [this, watcher, page, region, key] {
+        watcher->deleteLater();
+        m_patching.remove(page);
+        const QImage patch = watcher->result();
+        const auto it = m_cache.find(page);
+        if (!patch.isNull() && it != m_cache.end() && it->cacheKey() == key && !m_stale.contains(page)) {
+            QPainter p(&*it);
+            p.setCompositionMode(QPainter::CompositionMode_Source);
+            p.drawImage(region.topLeft(), patch);
+            p.end();
+            viewport()->update();
+        }
+        if (m_dirtyAreas.contains(page)) {
+            startPatch(page);
+        }
+    });
+    watcher->setFuture(QtConcurrent::run([doc = m_doc, page, size, region, dark = m_dark] {
+        QImage image = doc->render(page, size, region);
+        if (dark && !image.isNull()) {
+            darkenImage(image);
+        }
+        return image;
+    }));
+}
+
+void PdfView::reportPages()
+{
+    if (!m_scripts) {
+        return;
+    }
+    QSet<int> pages;
+    if (isVisible() && !m_rects.isEmpty()) {
+        const auto [first, last] = visibleRange();
+        for (int page = first; page <= last; ++page) {
+            pages.insert(page);
+        }
+    }
+    m_scripts->setVisiblePages(this, pages, m_currentPage);
+}
+
+std::optional<WidgetData> PdfView::widgetAt(int page, QPointF n, bool blocking) const
+{
+    if (!m_scripts || !ScriptHost::enabled() || m_scripts->isStopped()) {
+        return std::nullopt;
+    }
+    QList<WidgetData> list;
+    if (blocking) {
+        list = m_doc->widgets(page);
+    } else if (!m_doc->cachedWidgets(page, &list)) {
+        return std::nullopt;
+    }
+    for (auto it = list.crbegin(); it != list.crend(); ++it) {
+        if (it->visible && it->area.contains(n)) {
+            return *it; // the topmost
+        }
+    }
+    return std::nullopt;
 }
 
 // --- geometry helpers ------------------------------------------------------
@@ -1656,6 +1786,16 @@ void PdfView::mousePressEvent(QMouseEvent *event)
             m_drag = Drag::PendingAnnot;
             return;
         }
+        if (const std::optional<WidgetData> w = widgetAt(page, n, true)) {
+            // A button of the document's own, e.g. an animation's controls.
+            clearTextSelection();
+            selectAnnotation(-1, QString());
+            m_pressWidget = w;
+            m_pressWidgetPage = page;
+            m_drag = Drag::PendingWidget;
+            m_scripts->mouseDown(this, *w, event->modifiers());
+            return;
+        }
         clearTextSelection();
         if (shift) {
             // Shift+drag selects annotations by area even over text.
@@ -1792,6 +1932,8 @@ void PdfView::mouseMoveEvent(QMouseEvent *event)
     case Drag::MoveAnnot:
         viewport()->update();
         break;
+    case Drag::PendingWidget:
+        break;
     case Drag::Band:
         updateBand();
         break;
@@ -1844,6 +1986,16 @@ void PdfView::mouseReleaseEvent(QMouseEvent *event)
             activateLink(*link);
         }
         break;
+    case Drag::PendingWidget: {
+        // Released over the same widget: that is a click.
+        int page;
+        QPointF n;
+        const std::optional<WidgetData> w = std::exchange(m_pressWidget, std::nullopt);
+        if (w && m_scripts && locate(pos, &page, &n) && page == m_pressWidgetPage && w->area.contains(n)) {
+            m_scripts->mouseUp(this, *w, event->modifiers());
+        }
+        break;
+    }
     case Drag::MoveAnnot: {
         const QPoint delta = pos - m_pressPos;
         QList<AnnotationData> list;
@@ -1876,6 +2028,7 @@ void PdfView::mouseReleaseEvent(QMouseEvent *event)
     }
     m_pressAnnot.reset();
     m_pressLink.reset();
+    m_pressWidget.reset();
     viewport()->update();
     updateCursor(pos);
 }
@@ -1885,6 +2038,11 @@ void PdfView::mouseDoubleClickEvent(QMouseEvent *event)
     int page;
     QPointF n;
     if (event->button() != Qt::LeftButton || m_tool != Tool::Select || !locate(event->position().toPoint(), &page, &n)) {
+        return;
+    }
+    if (!annotationAt(page, n, true) && widgetAt(page, n, true)) {
+        // To a button, a quick second click is just another click.
+        mousePressEvent(event);
         return;
     }
     if (const std::optional<AnnotationData> a = annotationAt(page, n, true)) {
@@ -2011,12 +2169,13 @@ void PdfView::updateCursor(QPoint pos)
     if (locate(pos, &page, &n)) {
         // Hovering must never wait for a render, so only use what is cached.
         const std::optional<AnnotationData> a = annotationAt(page, n, false);
-        const std::optional<LinkData> link = m_tool == Tool::Select && !a ? linkAt(page, n, false) : std::nullopt;
+        const std::optional<WidgetData> widget = m_tool == Tool::Select && !a ? widgetAt(page, n, false) : std::nullopt;
+        const std::optional<LinkData> link = m_tool == Tool::Select && !a && !widget ? linkAt(page, n, false) : std::nullopt;
         const auto text = m_doc->cachedPageText(page);
         const bool onText = text && charAt(*text, page, n, false) >= 0;
         switch (m_tool) {
         case Tool::Select:
-            if (a || link) {
+            if (a || widget || link) {
                 shape = Qt::PointingHandCursor;
             } else if (onText) {
                 shape = Qt::IBeamCursor;
@@ -2037,6 +2196,8 @@ void PdfView::updateCursor(QPoint pos)
         }
         if (a && a->kind != AnnotationData::Kind::Text) {
             tip = a->contents;
+        } else if (widget) {
+            tip = widget->tip;
         } else if (link) {
             switch (link->kind) {
             case LinkData::Kind::Goto:
@@ -2065,6 +2226,8 @@ bool PdfView::event(QEvent *event)
 {
     if (event->type() == QEvent::DevicePixelRatioChange || event->type() == QEvent::Show) {
         requestRenders(0);
+    } else if (event->type() == QEvent::Hide) {
+        reportPages(); // none: hidden pages close
     }
     return QAbstractScrollArea::event(event);
 }

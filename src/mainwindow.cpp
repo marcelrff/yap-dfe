@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "scripting.h"
 
 #include "document.h"
 #include "findbar.h"
@@ -315,6 +316,7 @@ MainWindow::MainWindow(QWidget *parent)
         }
     });
 
+    ScriptHost::setEnabled(appSettings().value(QStringLiteral("runScripts"), true).toBool());
     createActions();
     createToolActions();
 
@@ -417,6 +419,17 @@ void MainWindow::createActions()
         applyDarkPages();
     });
     m_darkPagesAction->setCheckable(true);
+    view->addSeparator();
+    QAction *scripts = add(view, tr("&Run Document Scripts"), {}, [](bool on) {
+        appSettings().setValue(QStringLiteral("runScripts"), on);
+        ScriptHost::setEnabled(on);
+    });
+    scripts->setCheckable(true);
+    scripts->setChecked(ScriptHost::enabled());
+    // Another window may have switched it.
+    connect(view, &QMenu::aboutToShow, scripts, [scripts] {
+        scripts->setChecked(ScriptHost::enabled());
+    });
     view->addSeparator();
     m_splitAction = add(view, tr("&Split View"), {QKeySequence(Qt::Key_F8)}, [this] { toggleSplit(); });
     m_splitAction->setCheckable(true);

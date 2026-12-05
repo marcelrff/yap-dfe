@@ -5,6 +5,7 @@
 #include "mainwindow.h"
 #include "pdfview.h"
 #include "redact.h"
+#include "scripting.h"
 #include "singleinstance.h"
 #include "startpage.h"
 #include "tabpane.h"
@@ -1964,6 +1965,177 @@ private Q_SLOTS:
 
     // The status bar describes the view being scrolled or zoomed, also when
     // that is the other pane.
+    // Document JavaScript, the way the animate package uses it: a page open
+    // script starts a timer that swaps two frames (fields shown and hidden),
+    // the close script stops it, and buttons run scripts on mouse down / up.
+    void scripts()
+    {
+        const auto action = [](const QByteArray &js) {
+            return "<< /S /JavaScript /JS " + js + " 0 R >>";
+        };
+        const QByteArray ap = "/Type /XObject /Subtype /Form /BBox [0 0 200 200]";
+        const QByteArray widget = "/Type /Annot /Subtype /Widget /FT /Btn /Ff 65536 /P 3 0 R ";
+        QList<QByteArray> objects{
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [8 0 R 9 0 R 10 0 R 11 0 R 12 0 R] >>"
+            " /Names << /JavaScript << /Names [(init) 13 0 R] >> >> >>",
+            "<< /Type /Pages /Count 2 /Kids [3 0 R 4 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 5 0 R /Annots [8 0 R 9 0 R 10 0 R 11 0 R 12 0 R] >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 6 0 R >>",
+            stream(""),
+            stream(""),
+            stream("1 0 0 rg 0 0 200 200 re f", ap), // 7: red frame
+            "<< " + widget + "/T (f.0) /F 4 /Rect [100 450 300 650] /AP << /N 7 0 R >> >>",
+            "<< " + widget + "/T (f.1) /F 6 /Rect [100 450 300 650] /AP << /N 14 0 R >> >>",
+            // 10: on top of both, like animate's: no looks, only scripts
+            "<< " + widget + "/T (anm) /F 4 /Rect [100 450 300 650] /AA << /PO " + action("15") + " /PC " + action("16") + " /D "
+                + action("17") + " /U " + action("18") + " >> >>",
+            "<< " + widget + "/T (show) /TU (Show blue) /F 4 /Rect [100 720 200 770] /AP << /N 19 0 R >> /AA << /U " + action("20") + " >> >>",
+            "<< " + widget + "/T (loop) /F 4 /Rect [300 720 400 770] /AP << /N 19 0 R >> /A " + action("21") + " >>",
+            action("22"),
+            stream("0 0 1 rg 0 0 200 200 re f", ap), // 14: blue frame
+            stream("app.alert('open'); if (!timer) timer = app.setInterval('step()', 40);"
+                   " app.setTimeOut(\"app.launchURL('https://example.org/timer')\", 10);"),
+            stream("app.clearInterval(timer); timer = null; app.alert('close');"),
+            stream("app.alert('down ' + event.shift + ' ' + event.targetName);"),
+            stream("app.launchURL('https://example.org/click');"),
+            stream("0.5 g 0 0 200 200 re f", ap), // 19: grey button
+            stream("app.clearInterval(timer); timer = null; getField('f.0').display = display.hidden;"
+                   " getField('f.1').display = display.visible; shown = 1;"
+                   " app.alert('shown ' + getField('f.1').display + ' ' + this.numPages);"),
+            stream("while (true) {}"),
+            stream("var shown = 0, timer = null;"
+                   " function step() { this.getField('f.' + shown).display = display.hidden; shown = 1 - shown;"
+                   " getField('f.' + shown).display = display.visible; }"),
+        };
+        const QString path = m_dir.filePath(QStringLiteral("scripts.pdf"));
+        QVERIFY(writeRawPdf(path, "1.5", objects));
+
+        QStringList alerts;
+        QList<QUrl> urls;
+        const auto savedAlert = ScriptHost::alertHandler;
+        const auto savedOpener = PdfView::urlOpener;
+        const int savedLimit = ScriptHost::timeLimitMs;
+        const auto restore = qScopeGuard([&] {
+            ScriptHost::alertHandler = savedAlert;
+            PdfView::urlOpener = savedOpener;
+            ScriptHost::timeLimitMs = savedLimit;
+            ScriptHost::setEnabled(true);
+        });
+        ScriptHost::alertHandler = [&](QWidget *, const QString &, const QString &message) -> QWidget * {
+            alerts << message;
+            return nullptr;
+        };
+        PdfView::urlOpener = [&](QWidget *, const QUrl &url) { urls << url; };
+
+        {
+            Document::LoadStatus status;
+            const auto doc = Document::load(path, QString(), &status);
+            QCOMPARE(status, Document::LoadStatus::Ok);
+            QVERIFY(doc->hasScripts());
+            // Only widgets with click scripts count; the frames have none.
+            const QList<WidgetData> widgets = doc->widgets(0);
+            QCOMPARE(widgets.size(), 3);
+            QCOMPARE(widgets.at(0).name, QStringLiteral("anm"));
+            QVERIFY(!widgets.at(0).mouseDown.isEmpty() && !widgets.at(0).mouseUp.isEmpty());
+            QCOMPARE(widgets.at(1).tip, QStringLiteral("Show blue"));
+            QVERIFY(widgets.at(2).mouseUp.contains(QStringLiteral("while"))); // a plain /A action
+            QStringList open, close;
+            QVERIFY(doc->cachedPageScripts(0, &open, &close));
+            QCOMPARE(open.size(), 1);
+            QCOMPARE(close.size(), 1);
+            QVERIFY(doc->widgets(1).isEmpty());
+            const auto frame = doc->field(QStringLiteral("f.1"));
+            QVERIFY(frame && !frame->visible);
+            QCOMPARE(frame->type, QStringLiteral("button"));
+            QVERIFY(!doc->field(QStringLiteral("nothing")));
+            // A file without forms has no scripts to run.
+            QVERIFY(!Document::load(m_a, QString(), &status)->hasScripts());
+        }
+
+        Fixture f;
+        f.window.openFile(path);
+        PdfView *v = f.left->currentView();
+        const auto doc = v->document();
+        QTRY_VERIFY(alerts.contains(QStringLiteral("open")));
+
+        // The timer swaps the frames, and the view shows each.
+        const QRectF area = doc->field(QStringLiteral("f.0"))->area;
+        const QPoint centre = v->viewportPoint(0, area.center());
+        QVERIFY(v->viewport()->rect().contains(centre));
+        const auto colour = [&] {
+            return v->viewport()->grab().toImage().pixelColor(centre);
+        };
+        const auto blue = [&] {
+            const QColor c = colour();
+            return c.blue() > 200 && c.red() < 60;
+        };
+        const auto red = [&] {
+            const QColor c = colour();
+            return c.red() > 200 && c.blue() < 60;
+        };
+        QTRY_VERIFY(blue());
+        QTRY_VERIFY(red());
+        QTest::qWait(50);
+        QVERIFY(urls.isEmpty()); // a timer may not open web pages
+
+        // A click: mouse down, then mouse up, which may open one.
+        QTest::mouseClick(v->viewport(), Qt::LeftButton, Qt::ShiftModifier, centre);
+        QVERIFY(alerts.contains(QStringLiteral("down true anm")));
+        QCOMPARE(urls, QList<QUrl>{QUrl(QStringLiteral("https://example.org/click"))});
+        QVERIFY(!v->hasTextSelection());
+
+        // The button stops the timer on the blue frame.
+        const QList<WidgetData> widgets = doc->widgets(0);
+        QTest::mouseClick(v->viewport(), Qt::LeftButton, {}, v->viewportPoint(0, widgets.at(1).area.center()));
+        QVERIFY(alerts.contains(QStringLiteral("shown 0 2")));
+        QVERIFY(doc->field(QStringLiteral("f.1"))->visible);
+        QVERIFY(!doc->field(QStringLiteral("f.0"))->visible);
+        QTRY_VERIFY(blue());
+        QTest::qWait(120);
+        QVERIFY(blue());
+
+        // That is no edit: the file is written with the fields as they were.
+        QVERIFY(!doc->isModified());
+        const QString copy = m_dir.filePath(QStringLiteral("scripts-saved.pdf"));
+        QString error;
+        QVERIFY2(doc->save(copy, &error), qPrintable(error));
+        QVERIFY(doc->field(QStringLiteral("f.1"))->visible);
+        {
+            Document::LoadStatus status;
+            const auto saved = Document::load(copy, QString(), &status);
+            QVERIFY(saved->field(QStringLiteral("f.0"))->visible);
+            QVERIFY(!saved->field(QStringLiteral("f.1"))->visible);
+        }
+
+        // Switching scripts off puts the fields back; on, the page opens again.
+        alerts.clear();
+        trigger(f.window, QStringLiteral("Run Document Scripts"));
+        QVERIFY(!ScriptHost::enabled());
+        QVERIFY(doc->field(QStringLiteral("f.0"))->visible);
+        QTRY_VERIFY(red());
+        QTest::mouseClick(v->viewport(), Qt::LeftButton, {}, centre);
+        QVERIFY(alerts.isEmpty());
+        trigger(f.window, QStringLiteral("Run Document Scripts"));
+        QTRY_VERIFY(alerts.contains(QStringLiteral("open")));
+
+        // Leaving the page closes it, coming back opens it.
+        alerts.clear();
+        v->goToPage(1);
+        QTRY_VERIFY(alerts.contains(QStringLiteral("close")));
+        v->goToPage(0);
+        QTRY_VERIFY(alerts.contains(QStringLiteral("open")));
+
+        // A script that never ends is stopped, and the document's scripts with it.
+        ScriptHost::timeLimitMs = 200;
+        alerts.clear();
+        QTest::mouseClick(v->viewport(), Qt::LeftButton, {}, v->viewportPoint(0, widgets.at(2).area.center()));
+        QVERIFY(doc->scriptHost()->isStopped());
+        QCOMPARE(alerts.size(), 1);
+        QVERIFY(alerts.first().contains(QStringLiteral("too long")));
+        QTest::mouseClick(v->viewport(), Qt::LeftButton, Qt::ShiftModifier, centre);
+        QCOMPARE(alerts.size(), 1);
+    }
+
     void statusFollowsScrolledPane()
     {
         Fixture f;

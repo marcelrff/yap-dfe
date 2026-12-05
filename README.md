@@ -1,12 +1,12 @@
 # yap-dfe
 
 Yet Another P-DF Editor: tabbed, with side-by-side panes in one window,
-annotations, search and a dark mode.
+annotations, search, a dark mode and document JavaScript (animations).
 C++20, Qt 6, Poppler, qpdf and MuPDF.
 
 ## Build
 
-Needs `qt6-base`, `poppler-qt6`, `qpdf`, `libmupdf`, `cmake` and `ninja` (Arch
+Needs `qt6-base`, `qt6-declarative` (its JavaScript engine), `poppler-qt6`, `qpdf`, `libmupdf`, `cmake` and `ninja` (Arch
 package names).
 
 Linking MuPDF (AGPL-3.0) together with Poppler (GPL) puts the yap-dfe binary
@@ -121,6 +121,30 @@ open and brings it to the front. `--new-window` opens a separate one instead.
   or recovered afterwards. Nothing moves up to fill the gap; images, lines
   and annotations stay. Like other edits, it can be undone with Ctrl+Z.
 
+## Scripts and animations
+
+PDFs can carry JavaScript, and yap-dfe runs it, so animations made with the
+LaTeX `animate` package play: click the animation to start it, hold the
+button down on it to pause, Shift+click to reverse; the control buttons below
+it work as in Acrobat. An animation pauses and rewinds when its page leaves
+the view or its tab is hidden.
+
+- Scripts run when a page comes into view or leaves it, when a button of
+  the document is clicked, and once on opening (document-level scripts).
+- Covered of Acrobat's JavaScript API: fields (`getField`, `display`,
+  `hidden`; reading `value` of text fields), `app.setInterval` /
+  `setTimeOut` and their `clear…`, `app.alert`, `app.launchURL`,
+  `app.execMenuItem` for page navigation, `pageNum`, `numPages`, `event`.
+  Not covered: filling in forms, so form calculation and validation scripts,
+  and `animate`'s non-default `method=icon` and `method=ocg`.
+- Scripts can only do that: they have no access to files or the network, a
+  web page opens only in answer to a click, an alert never blocks, and a
+  script that runs for more than two seconds is stopped along with the rest
+  of that document's scripts.
+- What scripts show or hide is never saved and does not count as a change.
+- View ▸ Run Document Scripts switches all of this off (and on), and is
+  remembered.
+
 ## Pages
 
 Edit → Remove Pages…, Edit → Rotate Pages… and File → Extract Pages… ask
@@ -146,6 +170,7 @@ coloured strip on top is the one keyboard commands apply to.
 - `src/pdfview.*` — continuous-scroll view with background rendering
 - `src/findbar.*` — the search strip
 - `src/tabpane.*` — one tab strip and its views
+- `src/scripting.*` — runs a document's JavaScript (Acrobat API subset)
 - `src/startpage.*` — what an empty window shows: the recent files
 - `src/mainwindow.*` — the two panes, menus and shortcuts
 - `src/singleinstance.*` — hands a second launch's files to the running window
