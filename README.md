@@ -85,6 +85,7 @@ open and brings it to the front. `--new-window` opens a separate one instead.
 | Comment | Alt+8 |
 | Text | Alt+9 |
 | Pen (red) | Alt+0 |
+| Line (red, straight) | Alt+L |
 | Undo / redo | Ctrl+Z / Ctrl+Shift+Z |
 | Copy selected text | Ctrl+C |
 | Remove selected text from the PDF | Shift+Del |
@@ -103,6 +104,10 @@ open and brings it to the front. `--new-window` opens a separate one instead.
 - Pen: draw with the left button held. The tool stays on; every stroke is
   an annotation of its own, so Ctrl+Z takes back the last one, and in Select
   a stroke can be clicked (on the line), dragged elsewhere or deleted.
+  Esc while the button is still down drops the stroke being drawn.
+- Line: press where the line should start and release where it should end;
+  Shift keeps it horizontal, vertical or at 45°. Otherwise it works like
+  the pen, and is saved the same way, as an ink annotation with two points.
 - In Select, click an annotation to select it, drag comments and text to move
   them, right-click for more (recolour, delete).
 - Select several: drag a rectangle from blank paper (Shift+drag works over
@@ -111,7 +116,7 @@ open and brings it to the front. `--new-window` opens a separate one instead.
   recolour highlights) then act on all of them, and Ctrl+Z undoes it in one
   step.
 - Annotations are standard PDF annotations and show up in other viewers.
-  Pen strokes get an appearance stream (drawn by MuPDF) on saving, since
+  Pen strokes and lines get an appearance stream (drawn by MuPDF) on saving, since
   some viewers, Apple's Preview among them, show nothing without one.
 - Saving also repacks the file, without loss, when that makes it smaller.
   Signed, PDF/A, linearized and damaged files are never repacked, and the PDF

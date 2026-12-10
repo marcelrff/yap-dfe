@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <numbers>
 #include <utility>
 
 namespace {
@@ -835,6 +836,14 @@ void PdfView::finishStroke()
         return;
     }
     const QSizeF pt = m_doc->pageSize(page);
+    if (m_tool == Tool::Line) {
+        // A click, or barely a drag: no line, rather than a stray dot.
+        const QPointF d((stroke.last().x() - stroke.first().x()) * pt.width(), (stroke.last().y() - stroke.first().y()) * pt.height());
+        if (std::hypot(d.x(), d.y()) < 1) {
+            viewport()->update();
+            return;
+        }
+    }
     AnnotationData d;
     d.page = page;
     d.kind = AnnotationData::Kind::Ink;
@@ -850,6 +859,37 @@ void PdfView::finishStroke()
     // Show it right away; the re-rendered page replaces this overlay.
     m_overlays[page].append({d.kind, d.color, {}, stroke});
     m_doc->addAnnotation(d);
+}
+
+// Puts the end of the line being drawn where the mouse is, or with `snap`
+// (Shift held) on the nearest multiple of 45°, measured on the page rather
+// than in normalised units. Either way the line ends at the page edge.
+void PdfView::updateLine(bool snap)
+{
+    const QPointF start = m_stroke.constFirst();
+    QPointF end(std::clamp(m_lineEnd.x(), 0.0, 1.0), std::clamp(m_lineEnd.y(), 0.0, 1.0));
+    if (snap) {
+        const QSizeF pt = m_doc->pageSize(m_strokePage);
+        const QPointF d((m_lineEnd.x() - start.x()) * pt.width(), (m_lineEnd.y() - start.y()) * pt.height());
+        const double step = std::numbers::pi / 4;
+        const double angle = std::round(std::atan2(d.y(), d.x()) / step) * step;
+        const double cos = std::cos(angle), sin = std::sin(angle);
+        const QPointF dir(cos / pt.width(), sin / pt.height()); // one point along the line, normalised
+        double length = std::max(0.0, d.x() * cos + d.y() * sin); // in points
+        // Shorten rather than bend it at the page edge.
+        for (const auto [from, towards] : {std::pair(start.x(), dir.x()), std::pair(start.y(), dir.y())}) {
+            if (towards > 1e-9) {
+                length = std::min(length, (1 - from) / towards);
+            } else if (towards < -1e-9) {
+                length = std::min(length, -from / towards);
+            }
+        }
+        end = start + dir * length;
+    }
+    if (end != m_stroke.constLast()) {
+        m_stroke.last() = end;
+        viewport()->update();
+    }
 }
 
 void PdfView::onPageChanged(int page)
@@ -1225,6 +1265,10 @@ QColor PdfView::noteColor()
 void PdfView::setTool(Tool tool, const QColor &color)
 {
     finishEditor(true);
+    if (m_drag == Drag::Draw) {
+        m_drag = Drag::None;
+        finishStroke();
+    }
     m_tool = tool;
     m_toolColor = color;
     viewport()->update();
@@ -1711,13 +1755,25 @@ void PdfView::keyPressEvent(QKeyEvent *event)
     QScrollBar *v = verticalScrollBar();
     switch (event->key()) {
     case Qt::Key_Escape:
-        // Esc backs out one step at a time: selection first, then the tool.
-        if (hasTextSelection() || !m_selAnnots.isEmpty()) {
+        // Esc backs out one step at a time: the stroke being drawn, the
+        // selection, then the tool.
+        if (m_drag == Drag::Draw) {
+            m_drag = Drag::None;
+            m_stroke.clear();
+            m_strokePage = -1;
+            viewport()->update();
+        } else if (hasTextSelection() || !m_selAnnots.isEmpty()) {
             clearTextSelection();
             selectAnnotation(-1, QString());
         } else {
             Q_EMIT toolFinished();
         }
+        return;
+    case Qt::Key_Shift:
+        if (m_drag == Drag::Draw && m_tool == Tool::Line) {
+            updateLine(true);
+        }
+        QAbstractScrollArea::keyPressEvent(event);
         return;
     case Qt::Key_Space:
         v->triggerAction(event->modifiers() & Qt::ShiftModifier ? QAbstractSlider::SliderPageStepSub
@@ -1735,6 +1791,14 @@ void PdfView::keyPressEvent(QKeyEvent *event)
     default:
         QAbstractScrollArea::keyPressEvent(event);
     }
+}
+
+void PdfView::keyReleaseEvent(QKeyEvent *event)
+{
+    if (event->key() == Qt::Key_Shift && m_drag == Drag::Draw && m_tool == Tool::Line) {
+        updateLine(false);
+    }
+    QAbstractScrollArea::keyReleaseEvent(event);
 }
 
 void PdfView::startPan(QMouseEvent *event)
@@ -1847,10 +1911,15 @@ void PdfView::mousePressEvent(QMouseEvent *event)
         createNote(page, n);
         break;
     case Tool::Pen:
+    case Tool::Line:
         selectAnnotation(-1, QString());
         clearTextSelection();
         m_strokePage = page;
         m_stroke = {n};
+        if (m_tool == Tool::Line) {
+            m_stroke.append(n); // the end, which follows the mouse
+            m_lineEnd = n;
+        }
         m_drag = Drag::Draw;
         viewport()->update();
         break;
@@ -1944,6 +2013,11 @@ void PdfView::mouseMoveEvent(QMouseEvent *event)
     case Drag::Draw: {
         // The stroke stays on the page it began on.
         const QPointF raw = normalisedIn(m_strokePage, pos);
+        if (m_tool == Tool::Line) {
+            m_lineEnd = raw;
+            updateLine(event->modifiers() & Qt::ShiftModifier);
+            break;
+        }
         const QPointF n(std::clamp(raw.x(), 0.0, 1.0), std::clamp(raw.y(), 0.0, 1.0));
         if (n != m_stroke.constLast()) {
             m_stroke.append(n);
@@ -2192,6 +2266,7 @@ void PdfView::updateCursor(QPoint pos)
             break;
         case Tool::Note:
         case Tool::Pen:
+        case Tool::Line:
             shape = Qt::CrossCursor;
             break;
         case Tool::Text:

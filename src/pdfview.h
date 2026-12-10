@@ -33,7 +33,7 @@ class PdfView : public QAbstractScrollArea
 
 public:
     enum class ZoomMode { Custom, FitWidth, FitPage };
-    enum class Tool { Select, Highlight, Underline, StrikeOut, Note, Text, Pen };
+    enum class Tool { Select, Highlight, Underline, StrikeOut, Note, Text, Pen, Line };
 
     // Enough to put another view at the same place in the same document.
     struct ViewState {
@@ -148,6 +148,7 @@ protected:
     void scrollContentsBy(int dx, int dy) override;
     void wheelEvent(QWheelEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;
+    void keyReleaseEvent(QKeyEvent *event) override;
     void mousePressEvent(QMouseEvent *event) override;
     void mouseMoveEvent(QMouseEvent *event) override;
     void mouseReleaseEvent(QMouseEvent *event) override;
@@ -228,6 +229,7 @@ private:
     void finishEditor(bool accept);
     void paintStroke(QPainter &p, int page, const QColor &color, const QList<QPointF> &stroke) const;
     void finishStroke();
+    void updateLine(bool snap);
     void paintMarkup(QPainter &p, int page, AnnotationData::Kind kind, const QColor &color, const QList<QRectF> &rects) const;
     void updateCursor(QPoint viewportPos);
     void cancelSearch();
@@ -266,6 +268,7 @@ private:
     int m_pressWidgetPage = -1;
     int m_strokePage = -1; // the pen stroke being drawn
     QList<QPointF> m_stroke; // normalised
+    QPointF m_lineEnd; // Line: where the mouse is, before snapping
 
     QList<Anchor> m_back; // positions before each jump, the latest last
     QList<Anchor> m_forward;

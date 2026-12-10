@@ -152,6 +152,10 @@ QIcon toolIcon(PdfView::Tool tool, const QColor &color, const QColor &ink)
         p.drawPath(path);
         break;
     }
+    case PdfView::Tool::Line:
+        p.setPen(QPen(color, 6, Qt::SolidLine, Qt::RoundCap));
+        p.drawLine(10, 54, 54, 10);
+        break;
     case PdfView::Tool::Text:
         p.setPen(ink);
         p.drawText(box, Qt::AlignCenter, QStringLiteral("T"));
@@ -466,6 +470,7 @@ void MainWindow::createToolActions()
         QString text;
         Tool tool;
         QColor color;
+        QKeySequence key = {}; // empty: the next of Alt+1 … Alt+9, Alt+0
     };
     QList<Def> defs{{tr("&Select"), Tool::Select, QColor()}};
     for (const auto &[name, color] : PdfView::highlightColors()) {
@@ -476,6 +481,7 @@ void MainWindow::createToolActions()
     defs.append({tr("&Comment"), Tool::Note, PdfView::noteColor()});
     defs.append({tr("&Text"), Tool::Text, QColor(Qt::black)});
     defs.append({tr("&Pen"), Tool::Pen, PdfView::penColor()});
+    defs.append({tr("&Line"), Tool::Line, PdfView::penColor(), QKeySequence(Qt::ALT | Qt::Key_L)}); // the digits are used up
 
     QMenu *menu = new QMenu(tr("&Tools"), this);
     menuBar()->insertMenu(menuBar()->actions().at(2), menu); // after Edit
@@ -488,7 +494,7 @@ void MainWindow::createToolActions()
     int number = 1;
     for (const Def &def : std::as_const(defs)) {
         // Alt+1 … Alt+9 and then Alt+0, in toolbar order.
-        const QKeySequence key(Qt::ALT | Qt::Key(Qt::Key_0 + number++ % 10));
+        const QKeySequence key = def.key.isEmpty() ? QKeySequence(Qt::ALT | Qt::Key(Qt::Key_0 + number++ % 10)) : def.key;
         QAction *action = menu->addAction(def.text);
         action->setShortcut(key);
         action->setCheckable(true);

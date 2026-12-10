@@ -1252,6 +1252,140 @@ private Q_SLOTS:
         f.window.unsavedPrompt = [](const QString &) { return QMessageBox::Discard; };
     }
 
+    void line()
+    {
+        const QString copy = m_dir.filePath(QStringLiteral("line.pdf"));
+        QVERIFY(QFile::copy(m_b, copy));
+        Fixture f;
+        f.window.openFile(copy);
+        PdfView *v = f.left->currentView();
+        const std::shared_ptr<Document> doc = v->document();
+        QTRY_VERIFY(!f.window.isRendering());
+        const auto isRed = [](const QColor &c) {
+            return c.red() > 180 && c.green() < 110 && c.blue() < 110;
+        };
+        const auto colorAt = [v](QPointF n) {
+            return v->viewport()->grab().toImage().pixelColor(v->viewportPoint(0, n));
+        };
+        const auto near = [](QPointF p, QPointF q) {
+            return qAbs(p.x() - q.x()) < 0.01 && qAbs(p.y() - q.y()) < 0.01;
+        };
+        const auto press = [v](QPointF n) {
+            QTest::mousePress(v->viewport(), Qt::LeftButton, {}, v->viewportPoint(0, n));
+        };
+        const auto move = [v](QPointF n, Qt::KeyboardModifiers modifiers = {}) {
+            // QTest::mouseMove cannot hold Shift.
+            const QPoint pos = v->viewportPoint(0, n);
+            QMouseEvent event(QEvent::MouseMove, pos, v->viewport()->mapToGlobal(pos), Qt::NoButton, Qt::LeftButton, modifiers);
+            QApplication::sendEvent(v->viewport(), &event);
+        };
+        const auto release = [v](QPointF n, Qt::KeyboardModifiers modifiers = {}) {
+            QTest::mouseRelease(v->viewport(), Qt::LeftButton, modifiers, v->viewportPoint(0, n));
+        };
+
+        QCOMPARE(action(f.window, QStringLiteral("Line"))->shortcut(), QKeySequence(Qt::ALT | Qt::Key_L));
+        trigger(f.window, QStringLiteral("Line"));
+        QCOMPARE(f.window.tool(), PdfView::Tool::Line);
+
+        // Only where the button went down and came up count, not the way between.
+        // Everything stays in the strip below the blue band that the window shows.
+        const QPointF a(0.1, 0.28), b(0.3, 0.31), detour(0.2, 0.38);
+        QCOMPARE(colorAt((a + b) / 2), QColor(Qt::white));
+        press(a);
+        move(detour);
+        QVERIFY(isRed(colorAt((a + detour) / 2))); // visible while drawing
+        move(b);
+        QCOMPARE(colorAt((a + detour) / 2), QColor(Qt::white)); // follows the mouse
+        QVERIFY(isRed(colorAt((a + b) / 2)));
+        release(b);
+        QCOMPARE(doc->annotations(0).size(), 1);
+        const AnnotationData line = doc->annotations(0).first();
+        QCOMPARE(line.kind, AnnotationData::Kind::Ink);
+        QVERIFY(isRed(line.color));
+        QCOMPARE(line.paths.size(), 1);
+        QCOMPARE(line.paths.first().size(), 2);
+        QVERIFY(near(line.paths.first().first(), a));
+        QVERIFY(near(line.paths.first().last(), b));
+        QTRY_VERIFY(!f.window.isRendering());
+        QVERIFY(isRed(colorAt((a + b) / 2))); // in the re-rendered page
+        QCOMPARE(colorAt(detour), QColor(Qt::white));
+        QCOMPARE(f.window.tool(), PdfView::Tool::Line); // the tool stays on
+
+        // Shift keeps it to multiples of 45°, measured on the page.
+        const QSizeF pt = doc->pageSize(0);
+        press(QPointF(0.4, 0.3));
+        move(QPointF(0.6, 0.31), Qt::ShiftModifier);
+        release(QPointF(0.6, 0.31), Qt::ShiftModifier);
+        QCOMPARE(doc->annotations(0).size(), 2);
+        const QList<QPointF> level = doc->annotations(0).last().paths.first();
+        QVERIFY(qAbs(level.first().y() - level.last().y()) < 1e-4);
+        QVERIFY(qAbs(level.last().x() - 0.6) < 0.01);
+        const QPointF start(0.4, 0.33);
+        const QPointF slant = start + QPointF(50 / pt.width(), 45 / pt.height()); // 42° down to the right
+        press(start);
+        move(slant, Qt::ShiftModifier);
+        release(slant, Qt::ShiftModifier);
+        QCOMPARE(doc->annotations(0).size(), 3);
+        const QList<QPointF> diagonal = doc->annotations(0).last().paths.first();
+        const QPointF run((diagonal.last().x() - start.x()) * pt.width(), (diagonal.last().y() - start.y()) * pt.height());
+        QVERIFY2(run.x() > 45 && qAbs(run.x() - run.y()) < 0.5, qPrintable(QStringLiteral("%1, %2").arg(run.x()).arg(run.y())));
+
+        // Pressing Shift snaps the line at once, without moving the mouse.
+        press(QPointF(0.7, 0.28));
+        move(QPointF(0.8, 0.36));
+        QTest::keyPress(v, Qt::Key_Shift);
+        release(QPointF(0.8, 0.36), Qt::ShiftModifier);
+        QTest::keyRelease(v, Qt::Key_Shift);
+        QCOMPARE(doc->annotations(0).size(), 4);
+        const QList<QPointF> snapped = doc->annotations(0).last().paths.first();
+        QVERIFY(qAbs((snapped.last().x() - 0.7) * pt.width() - (snapped.last().y() - 0.28) * pt.height()) < 0.5);
+
+        // A snapped line stops at the page edge rather than bend there.
+        press(QPointF(0.9, 0.38));
+        move(QPointF(1.3, 0.39), Qt::ShiftModifier);
+        release(QPointF(1.3, 0.39), Qt::ShiftModifier);
+        QCOMPARE(doc->annotations(0).size(), 5);
+        const QList<QPointF> edge = doc->annotations(0).last().paths.first();
+        QVERIFY(near(edge.last(), QPointF(1.0, 0.38)));
+        QVERIFY(qAbs(edge.first().y() - edge.last().y()) < 1e-4);
+        trigger(f.window, QStringLiteral("Undo"));
+        trigger(f.window, QStringLiteral("Undo"));
+        trigger(f.window, QStringLiteral("Undo"));
+        trigger(f.window, QStringLiteral("Undo"));
+        QCOMPARE(doc->annotations(0).size(), 1);
+
+        // A click makes no line, and Esc drops the one being drawn.
+        QTest::mouseClick(v->viewport(), Qt::LeftButton, {}, v->viewportPoint(0, QPointF(0.5, 0.38)));
+        QCOMPARE(doc->annotations(0).size(), 1);
+        press(QPointF(0.5, 0.38));
+        move(QPointF(0.7, 0.38));
+        QTest::keyClick(v, Qt::Key_Escape);
+        QCOMPARE(f.window.tool(), PdfView::Tool::Line);
+        release(QPointF(0.7, 0.38));
+        QCOMPARE(doc->annotations(0).size(), 1);
+        QTRY_VERIFY(!f.window.isRendering());
+        QCOMPARE(colorAt(QPointF(0.6, 0.38)), QColor(Qt::white));
+
+        // Saved as a two-point ink annotation, and read back.
+        trigger(f.window, QStringLiteral("Save"));
+        Document::LoadStatus status;
+        const auto reloaded = Document::load(copy, QString(), &status);
+        QCOMPARE(status, Document::LoadStatus::Ok);
+        QCOMPARE(reloaded->annotations(0).size(), 1);
+        const AnnotationData back = reloaded->annotations(0).first();
+        QCOMPARE(back.kind, AnnotationData::Kind::Ink);
+        QVERIFY(isRed(back.color));
+        QCOMPARE(back.paths.first().size(), 2);
+        QVERIFY(near(back.paths.first().first(), a));
+        QVERIFY(near(back.paths.first().last(), b));
+
+        // In Select it is clicked on the line, like a pen stroke.
+        QTest::keyClick(v, Qt::Key_Escape);
+        QCOMPARE(f.window.tool(), PdfView::Tool::Select);
+        QTest::mouseClick(v->viewport(), Qt::LeftButton, {}, v->viewportPoint(0, (a + b) / 2));
+        QCOMPARE(v->selectedAnnotation(), line.id);
+    }
+
     void multiSelect()
     {
         const QString copy = m_dir.filePath(QStringLiteral("multi.pdf"));
